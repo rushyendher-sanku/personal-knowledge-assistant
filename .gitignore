@@ -1,0 +1,18 @@
+# Python-generated files
+__pycache__/
+.pytest_cache/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# IDE Generated files
+.idea/
+
+# Virtual environments
+.venv/
+# Environment variable file
+.env
+.env.*
+!.env.example
