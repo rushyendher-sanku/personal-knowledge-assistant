@@ -6,6 +6,7 @@ from pka.models.source_span import SourceSpan
 
 
 def config_version(config: ChunkConfig, *, algorithm_version: int) -> str:
+    """Fingerprint the chunking settings and the strategy's algorithm version."""
     return _hash_json(
         {
             "strategy": config.strategy,
@@ -23,6 +24,7 @@ def chunk_id(
     config_version: str,
     source_spans: list[SourceSpan],
 ) -> str:
+    """Derive a stable ID from the source revision, settings, and ordered spans."""
     return _hash_json(
         {
             "document_id": document_id,
@@ -34,5 +36,6 @@ def chunk_id(
 
 
 def _hash_json(payload: dict[str, object]) -> str:
+    """Return the SHA-256 digest of JSON serialized with stable key order and spacing."""
     canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return sha256(canonical_json.encode("utf-8")).hexdigest()
