@@ -4,5 +4,5 @@ from pka.models.passage import Passage
 
 
 class RetrievedPassage(BaseModel):
-    score: int
+    score: int | float
     passage: Passage

@@ -1,25 +1,44 @@
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from pka.llm.openrouter_client import OpenRouterClient
 from pka.models.answer_result import AnswerResult, CitedSource
+from pka.models.retrieved_passage import RetrievedPassage
+from pka.passage_adapter import to_passage
 from pka.prompt_builder import INSUFFICIENT_EVIDENCE_ANSWER, PromptBuilder
-from pka.retriever import LexicalRetriever
+from pka.retrieval.semantic_retriever import SemanticRetriever
 from pka.validator.citation_validator import CitationValidator
 
 
 class Orchestrator:
     def __init__(
         self,
-        retriever: LexicalRetriever,
+        retriever: SemanticRetriever,
         llm_client_factory: Callable[[], OpenRouterClient],
+        *,
+        source_paths: Mapping[str, str],
     ):
         self.retriever = retriever
         self.llm_client_factory = llm_client_factory
+        self.source_paths = source_paths
         self.prompt_builder = PromptBuilder()
         self.citation_validator = CitationValidator()
 
+    def retrieve_passages(self, question: str) -> list[RetrievedPassage]:
+        """Assign prompt citation IDs to the ranked semantic matches."""
+        return [
+            RetrievedPassage(
+                score=match.score,
+                passage=to_passage(
+                    match.chunk,
+                    source_path=self.source_paths[match.chunk.document_id],
+                    passage_id=f"P{match.rank}",
+                ),
+            )
+            for match in self.retriever.retrieve(question)
+        ]
+
     async def answer(self, question: str) -> AnswerResult:
-        retrieved_passages = self.retriever.retrieve(question)
+        retrieved_passages = self.retrieve_passages(question)
         if not retrieved_passages:
             return AnswerResult(answer=INSUFFICIENT_EVIDENCE_ANSWER)
 

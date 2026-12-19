@@ -6,12 +6,14 @@ from time import perf_counter
 from pka.chunking.fixed_size_chunker import FixedSizeChunker
 from pka.chunking.recursive_chunker import RecursiveChunker
 from pka.config import OpenRouterSettings
-from pka.corpus import Corpus
+from pka.embeddings.sentence_transformer_embedding_provider import SentenceTransformerEmbeddingProvider
+from pka.indexing.in_memory_vector_index import InMemoryVectorIndex
 from pka.ingestion.document_ingestor import DocumentIngestor
 from pka.ingestion.document_loader import DocumentLoader
 from pka.llm.openrouter_client import OpenRouterClient
 from pka.models.chunk import Chunk
 from pka.models.chunk_config import ChunkConfig
+from pka.models.embedding_config import EmbeddingConfig
 from pka.models.enums.chunking_enums import ChunkingStrategy, SizeUnit
 from pka.models.ingestion_result import (
     BatchIngestionResult,
@@ -19,11 +21,13 @@ from pka.models.ingestion_result import (
     IngestionResult,
     IngestionStatus,
 )
-from pka.models.passage import Passage
+from pka.models.retrieved_chunk import RetrievedChunk
 from pka.orchestrator import Orchestrator
-from pka.passage_adapter import to_passage
-from pka.prompt_builder import PromptBuilder
-from pka.retriever import LexicalRetriever
+from pka.prompt_builder import INSUFFICIENT_EVIDENCE_ANSWER, PromptBuilder
+from pka.retrieval.semantic_retriever import SemanticRetriever
+
+
+_DEFAULT_SOURCE_DIRECTORY = Path(__file__).resolve().parents[2] / "data"
 
 
 def main() -> None:
@@ -35,25 +39,25 @@ def main() -> None:
     mode.add_argument(
         "--preview-prompt",
         action="store_true",
-        help="Print the messages built from lexical retrieval.",
+        help="Print the messages built from semantic retrieval over the data directory.",
     )
     mode.add_argument(
         "--ingest", type=Path, metavar="SOURCE_DIRECTORY",
         help="Ingest documents recursively and print a summary.",
     )
     mode.add_argument(
-        "--retrieve", type=Path, metavar="SOURCE_DIRECTORY",
-        help="Ingest documents and print lexical matches with their source locations.",
+        "--retrieve", type=Path, nargs="?", const=_DEFAULT_SOURCE_DIRECTORY, metavar="SOURCE_DIRECTORY",
+        help="Print semantic matches and source locations (default source: data directory).",
     )
     parser.add_argument(
         "--chunk-strategy", type=ChunkingStrategy,
         choices=[strategy.value for strategy in ChunkingStrategy],
         default=ChunkingStrategy.RECURSIVE,
-        help="Chunking strategy for --retrieve (default: recursive).",
+        help="Chunking strategy for semantic retrieval (default: recursive).",
     )
     parser.add_argument(
         "--chunk-size", type=int, default=400,
-        help="Maximum chunk size in characters for --retrieve (default: 400).",
+        help="Maximum chunk size in characters for semantic retrieval (default: 400).",
     )
     args = parser.parse_args()
 
@@ -61,31 +65,47 @@ def main() -> None:
         _print_ingestion_summary(args.ingest)
         return
 
-    if args.retrieve is not None:
-        if args.chunk_size <= 0:
-            parser.error("--chunk-size must be positive")
-        config = ChunkConfig(
-            strategy=args.chunk_strategy, chunk_size=args.chunk_size, size_unit=SizeUnit.CHARACTER
-        )
-        _print_retrieved_passages(args.retrieve, args.prompt, config)
-        return
-
-    passages_path = Path(__file__).resolve().parents[2] / "data" / "passages.json"
-    corpus = Corpus(passages_path)
-    retriever = LexicalRetriever(corpus.get_knowledge_base())
-
-    if args.preview_prompt:
-        retrieved_passages = retriever.retrieve(args.prompt)
-        messages = PromptBuilder().build(args.prompt, retrieved_passages)
-        print("\n\n".join(f"[{message['role']}]\n{message['content']}" for message in messages))
-        return
-
-    orchestrator = Orchestrator(
-        retriever, lambda: OpenRouterClient(OpenRouterSettings.from_env())
+    if args.chunk_size <= 0:
+        parser.error("--chunk-size must be positive")
+    if not args.prompt.strip():
+        parser.error("prompt must contain non-whitespace text")
+    config = ChunkConfig(
+        strategy=args.chunk_strategy, chunk_size=args.chunk_size, size_unit=SizeUnit.CHARACTER
     )
+    chunks, source_paths = _load_chunks(args.retrieve or _DEFAULT_SOURCE_DIRECTORY, config)
+    if not chunks:
+        if args.retrieve is not None:
+            print("No usable passages were indexed.")
+        elif args.preview_prompt:
+            _print_messages(PromptBuilder().build(args.prompt, []))
+        else:
+            print(INSUFFICIENT_EVIDENCE_ANSWER)
+        return
+
     try:
+        provider = SentenceTransformerEmbeddingProvider(EmbeddingConfig())
+        metadata = provider.embedding_metadata
+        vector_index = InMemoryVectorIndex(metadata)
+        vectors = provider.embed_documents([chunk.text for chunk in chunks])
+        vector_index.add(chunks, vectors, embedding_metadata=metadata)
+        retriever = SemanticRetriever(provider, vector_index)
+
+        if args.retrieve is not None:
+            _print_retrieved_chunks(retriever.retrieve(args.prompt), source_paths)
+            return
+
+        orchestrator = Orchestrator(
+            retriever,
+            lambda: OpenRouterClient(OpenRouterSettings.from_env()),
+            source_paths=source_paths,
+        )
+        if args.preview_prompt:
+            passages = orchestrator.retrieve_passages(args.prompt)
+            _print_messages(orchestrator.prompt_builder.build(args.prompt, passages))
+            return
+
         result = asyncio.run(orchestrator.answer(args.prompt))
-    except (ValueError, RuntimeError) as error:
+    except (OSError, ValueError, RuntimeError) as error:
         raise SystemExit(str(error)) from None
 
     if warning := result.validation_warning:
@@ -94,7 +114,8 @@ def main() -> None:
     if result.sources:
         print("\nCited sources")
         for source in result.sources:
-            print(f"- [{source.id}] {source.section} — {source.source}")
+            location = f"{source.section} — {source.source}" if source.section else source.source
+            print(f"- [{source.id}] {location}")
 
 
 def _ingest_directory(source_directory: Path) -> tuple[Path, BatchIngestionResult]:
@@ -134,44 +155,39 @@ def _print_ingestion_summary(source_directory: Path) -> None:
     print(f"Processed {len(batch.results)} files in {batch.elapsed_seconds:.3f}s ({counts})")
 
 
-def _print_retrieved_passages(source_directory: Path, query: str, config: ChunkConfig) -> None:
-    """Retrieve passages from ingested documents and print their original source ranges."""
+def _load_chunks(source_directory: Path, config: ChunkConfig) -> tuple[list[Chunk], dict[str, str]]:
+    """Chunk usable documents and keep their paths available for citations."""
     chunker = (
         FixedSizeChunker(config)
         if config.strategy == ChunkingStrategy.FIXED_SIZE
         else RecursiveChunker(config)
     )
     _, batch = _ingest_directory(source_directory)
-    chunks_by_id: dict[str, Chunk] = {}
-    passages: list[Passage] = []
+    chunks: list[Chunk] = []
+    source_paths: dict[str, str] = {}
     for result in batch.results:
         document = result.document
         if document is None or result.status not in (
             IngestionStatus.SUCCESS, IngestionStatus.PARTIAL_SUCCESS
         ):
             continue
-        for chunk in chunker.chunk(document):
-            passage = to_passage(chunk, source_path=document.source_path)
-            passages.append(passage)
-            # Resolve retrieval IDs back to the chunk for page and offset metadata.
-            chunks_by_id[passage.id] = chunk
+        chunks.extend(chunker.chunk(document))
+        source_paths[document.id] = document.source_path
+    return chunks, source_paths
 
-    if not passages:
-        print("No usable passages were indexed.")
-        return
 
-    matches = LexicalRetriever(passages).retrieve(query)
-    if not matches:
-        print("No matching passages found.")
-        return
-
+def _print_retrieved_chunks(matches: list[RetrievedChunk], source_paths: dict[str, str]) -> None:
     for match in matches:
-        passage = match.passage
-        print(f"[{passage.id}] {passage.source} (score {match.score})")
-        for span in chunks_by_id[passage.id].source_spans:
+        chunk = match.chunk
+        print(f"[{chunk.chunk_id}] {source_paths[chunk.document_id]} (score {match.score:.4f})")
+        for span in chunk.source_spans:
             location = f"page {span.page_number}" if span.page_number is not None else "text unit"
             print(f"  {location}, characters [{span.start_offset}, {span.end_offset})")
-        print(f"{passage.text}\n")
+        print(f"{chunk.text}\n")
+
+
+def _print_messages(messages: list[dict[str, str]]) -> None:
+    print("\n\n".join(f"[{message['role']}]\n{message['content']}" for message in messages))
 
 
 if __name__ == "__main__":
