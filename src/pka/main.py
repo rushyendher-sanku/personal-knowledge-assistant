@@ -1,13 +1,17 @@
 import argparse
 import asyncio
+import os
+from contextlib import closing
 from pathlib import Path
 from time import perf_counter
+
+from dotenv import load_dotenv
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
 from pka.chunking.fixed_size_chunker import FixedSizeChunker
 from pka.chunking.recursive_chunker import RecursiveChunker
 from pka.config import OpenRouterSettings
 from pka.embeddings.sentence_transformer_embedding_provider import SentenceTransformerEmbeddingProvider
-from pka.indexing.in_memory_vector_index import InMemoryVectorIndex
 from pka.ingestion.document_ingestor import DocumentIngestor
 from pka.ingestion.document_loader import DocumentLoader
 from pka.llm.openrouter_client import OpenRouterClient
@@ -22,9 +26,11 @@ from pka.models.ingestion_result import (
     IngestionStatus,
 )
 from pka.models.retrieved_chunk import RetrievedChunk
+from pka.models.vector_store_config import DistanceMetric, VectorStoreConfig
 from pka.orchestrator import Orchestrator
 from pka.prompt_builder import INSUFFICIENT_EVIDENCE_ANSWER, PromptBuilder
 from pka.retrieval.semantic_retriever import SemanticRetriever
+from pka.vector_store.qdrant_vector_store import QdrantVectorStore
 
 
 _DEFAULT_SOURCE_DIRECTORY = Path(__file__).resolve().parents[2] / "data"
@@ -42,8 +48,8 @@ def main() -> None:
         help="Print the messages built from semantic retrieval over the data directory.",
     )
     mode.add_argument(
-        "--ingest", type=Path, metavar="SOURCE_DIRECTORY",
-        help="Ingest documents recursively and print a summary.",
+        "--ingest", type=Path, nargs="?", const=_DEFAULT_SOURCE_DIRECTORY, metavar="SOURCE_DIRECTORY",
+        help="Ingest documents recursively and print a summary (default source: data directory).",
     )
     mode.add_argument(
         "--retrieve", type=Path, nargs="?", const=_DEFAULT_SOURCE_DIRECTORY, metavar="SOURCE_DIRECTORY",
@@ -85,27 +91,39 @@ def main() -> None:
     try:
         provider = SentenceTransformerEmbeddingProvider(EmbeddingConfig())
         metadata = provider.embedding_metadata
-        vector_index = InMemoryVectorIndex(metadata)
-        vectors = provider.embed_documents([chunk.text for chunk in chunks])
-        vector_index.add(chunks, vectors, embedding_metadata=metadata)
-        retriever = SemanticRetriever(provider, vector_index)
-
-        if args.retrieve is not None:
-            _print_retrieved_chunks(retriever.retrieve(args.prompt), source_paths)
-            return
-
-        orchestrator = Orchestrator(
-            retriever,
-            lambda: OpenRouterClient(OpenRouterSettings.from_env()),
-            source_paths=source_paths,
+        load_dotenv()
+        store_config = VectorStoreConfig(
+            url=os.getenv("QDRANT_URL", "http://localhost:6333"),
+            collection_name=os.getenv("QDRANT_COLLECTION", "pka_chunks"),
+            distance_metric=DistanceMetric.COSINE,
+            embedding_metadata=metadata,
+            batch_size=128,
         )
-        if args.preview_prompt:
-            passages = orchestrator.retrieve_passages(args.prompt)
-            _print_messages(orchestrator.prompt_builder.build(args.prompt, passages))
-            return
+        store = QdrantVectorStore(
+            store_config, query_chunk_ids=(chunk.chunk_id for chunk in chunks)
+        )
+        with closing(store):
+            store.initialize()
+            vectors = provider.embed_documents([chunk.text for chunk in chunks])
+            store.upsert(chunks, vectors, embedding_metadata=metadata)
+            retriever = SemanticRetriever(provider, store)
 
-        result = asyncio.run(orchestrator.answer(args.prompt))
-    except (OSError, ValueError, RuntimeError) as error:
+            if args.retrieve is not None:
+                _print_retrieved_chunks(retriever.retrieve(args.prompt), source_paths)
+                return
+
+            orchestrator = Orchestrator(
+                retriever,
+                lambda: OpenRouterClient(OpenRouterSettings.from_env()),
+                source_paths=source_paths,
+            )
+            if args.preview_prompt:
+                passages = orchestrator.retrieve_passages(args.prompt)
+                _print_messages(orchestrator.prompt_builder.build(args.prompt, passages))
+                return
+
+            result = asyncio.run(orchestrator.answer(args.prompt))
+    except (OSError, ValueError, RuntimeError, ResponseHandlingException, UnexpectedResponse) as error:
         raise SystemExit(str(error)) from None
 
     if warning := result.validation_warning:
