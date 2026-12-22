@@ -4,6 +4,7 @@ import numpy as np
 
 from pka.models.chunk import Chunk
 from pka.models.embedding_metadata import EmbeddingMetadata
+from pka.models.retrieval_filter import RetrievalFilter
 from pka.models.retrieved_chunk import RetrievedChunk
 
 
@@ -23,7 +24,10 @@ class BaseVectorStore(ABC):
             chunks: list[Chunk],
             embeddings: np.ndarray,
             *,
+            top_k: int,
             embedding_metadata: EmbeddingMetadata,
+            score_threshold: float | None = None,
+            filters: RetrievalFilter | None = None
     ) -> None:
         ...
 

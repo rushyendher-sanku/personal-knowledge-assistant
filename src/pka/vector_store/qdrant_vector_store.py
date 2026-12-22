@@ -11,6 +11,7 @@ from qdrant_client.http.exceptions import UnexpectedResponse
 from pka.indexing.embedding_validation import validate_cosine_embeddings
 from pka.models.chunk import Chunk
 from pka.models.embedding_metadata import EmbeddingMetadata
+from pka.models.retrieval_filter import RetrievalFilter
 from pka.models.retrieved_chunk import RetrievedChunk
 from pka.models.vector_store_config import DistanceMetric, VectorStoreConfig
 from pka.vector_store.base_vector_store import BaseVectorStore
@@ -135,12 +136,26 @@ class QdrantVectorStore(BaseVectorStore):
             ]
             self.client.upsert(collection_name=config.collection_name, points=points, wait=True)
 
+    @staticmethod
+    def _build_query_filter(filters: RetrievalFilter | None) -> models.Filter | None:
+        if filters is None:
+            return None
+
+        conditions: list[models.Condition] = []
+        for key, ids in (("document_id", filters.document_ids), ("chunk_id", filters.chunk_ids)):
+            if ids is not None:
+                conditions.append(models.FieldCondition(key=key, match=models.MatchAny(any=ids)))
+
+        return models.Filter(must=conditions) if conditions else None
+
     def query(
         self,
         embedding: np.ndarray,
         *,
         top_k: int,
         embedding_metadata: EmbeddingMetadata,
+        score_threshold: float | None = None,
+        filters: RetrievalFilter | None = None,
     ) -> list[RetrievedChunk]:
         self._require_initialized()
         self._validate_embedding_metadata(embedding_metadata)
@@ -152,13 +167,20 @@ class QdrantVectorStore(BaseVectorStore):
         vectors = validate_cosine_embeddings(
             embedding[np.newaxis, :], 1, self.embedding_metadata.dimension
         )
+        query_filter = self._build_query_filter(filters)
+        if query_filter is None:
+            query_filter = self._query_filter
+        elif self._query_filter is not None:
+            query_filter = models.Filter(must=[self._query_filter, query_filter])
+
         response = self.client.query_points(
             collection_name=self.vector_store_config.collection_name,
             query=vectors[0].tolist(),
-            query_filter=self._query_filter,
+            query_filter=query_filter,
             limit=top_k,
             with_payload=True,
-            with_vectors=False
+            with_vectors=False,
+            score_threshold=score_threshold,
         )
 
         return [
