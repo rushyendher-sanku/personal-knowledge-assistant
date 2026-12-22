@@ -25,6 +25,7 @@ from pka.models.ingestion_result import (
     IngestionResult,
     IngestionStatus,
 )
+from pka.models.retrieval_request import RetrievalRequest
 from pka.models.retrieved_chunk import RetrievedChunk
 from pka.models.vector_store_config import DistanceMetric, VectorStoreConfig
 from pka.orchestrator import Orchestrator
@@ -75,6 +76,7 @@ def main() -> None:
         parser.error("--chunk-size must be positive")
     if not args.prompt.strip():
         parser.error("prompt must contain non-whitespace text")
+    request = RetrievalRequest(query=args.prompt)
     config = ChunkConfig(
         strategy=args.chunk_strategy, chunk_size=args.chunk_size, size_unit=SizeUnit.CHARACTER
     )
@@ -83,7 +85,7 @@ def main() -> None:
         if args.retrieve is not None:
             print("No usable passages were indexed.")
         elif args.preview_prompt:
-            _print_messages(PromptBuilder().build(args.prompt, []))
+            _print_messages(PromptBuilder().build(request.query, []))
         else:
             print(INSUFFICIENT_EVIDENCE_ANSWER)
         return
@@ -109,7 +111,7 @@ def main() -> None:
             retriever = SemanticRetriever(provider, store)
 
             if args.retrieve is not None:
-                _print_retrieved_chunks(retriever.retrieve(args.prompt), source_paths)
+                _print_retrieved_chunks(retriever.retrieve(request), source_paths)
                 return
 
             orchestrator = Orchestrator(
@@ -118,11 +120,11 @@ def main() -> None:
                 source_paths=source_paths,
             )
             if args.preview_prompt:
-                passages = orchestrator.retrieve_passages(args.prompt)
-                _print_messages(orchestrator.prompt_builder.build(args.prompt, passages))
+                passages = orchestrator.retrieve_passages(request)
+                _print_messages(orchestrator.prompt_builder.build(request.query, passages))
                 return
 
-            result = asyncio.run(orchestrator.answer(args.prompt))
+            result = asyncio.run(orchestrator.answer(request))
     except (OSError, ValueError, RuntimeError, ResponseHandlingException, UnexpectedResponse) as error:
         raise SystemExit(str(error)) from None
 

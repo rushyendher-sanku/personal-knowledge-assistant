@@ -6,6 +6,7 @@ from pka.embeddings.embedding_provider import EmbeddingProvider
 from pka.indexing.embedding_validation import validate_cosine_embeddings
 from pka.models.chunk import Chunk
 from pka.models.embedding_metadata import EmbeddingMetadata
+from pka.models.retrieval_filter import RetrievalFilter
 from pka.models.retrieved_chunk import RetrievedChunk
 from pka.vector_store.base_vector_store import BaseVectorStore
 
@@ -68,6 +69,8 @@ class InMemoryVectorStore(BaseVectorStore):
         *,
         top_k: int,
         embedding_metadata: EmbeddingMetadata,
+        score_threshold: float | None = None,
+        filters: RetrievalFilter | None = None,
     ) -> list[RetrievedChunk]:
         with self._lock:
             entries = tuple(self._require_entries(embedding_metadata).values())
@@ -79,6 +82,15 @@ class InMemoryVectorStore(BaseVectorStore):
         vectors = validate_cosine_embeddings(
             embedding[np.newaxis, :], 1, self.embedding_metadata.dimension
         )
+        if filters is not None:
+            document_ids = set(filters.document_ids) if filters.document_ids is not None else None
+            chunk_ids = set(filters.chunk_ids) if filters.chunk_ids is not None else None
+            entries = tuple(
+                (chunk, vector)
+                for chunk, vector in entries
+                if (document_ids is None or chunk.document_id in document_ids)
+                and (chunk_ids is None or chunk.chunk_id in chunk_ids)
+            )
         if not entries:
             return []
 
@@ -86,7 +98,10 @@ class InMemoryVectorStore(BaseVectorStore):
         query /= np.linalg.norm(query)
         chunks, indexed_vectors = zip(*entries, strict=True)
         scores = np.clip(np.stack(indexed_vectors) @ query, -1.0, 1.0)
-        rows = np.argsort(-scores, kind="stable")[:int(top_k)]
+        rows = np.argsort(-scores, kind="stable")
+        if score_threshold is not None:
+            rows = rows[scores[rows] > score_threshold]
+        rows = rows[:int(top_k)]
         return [
             RetrievedChunk(chunk=chunks[row], score=float(scores[row]), rank=rank)
             for rank, row in enumerate(rows, start=1)

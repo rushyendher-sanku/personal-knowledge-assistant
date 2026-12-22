@@ -2,6 +2,7 @@ from collections.abc import Callable, Mapping
 
 from pka.llm.openrouter_client import OpenRouterClient
 from pka.models.answer_result import AnswerResult, CitedSource
+from pka.models.retrieval_request import RetrievalRequest
 from pka.models.retrieved_passage import RetrievedPassage
 from pka.passage_adapter import to_passage
 from pka.prompt_builder import INSUFFICIENT_EVIDENCE_ANSWER, PromptBuilder
@@ -23,8 +24,9 @@ class Orchestrator:
         self.prompt_builder = PromptBuilder()
         self.citation_validator = CitationValidator()
 
-    def retrieve_passages(self, question: str) -> list[RetrievedPassage]:
+    def retrieve_passages(self, question: RetrievalRequest | str) -> list[RetrievedPassage]:
         """Assign prompt citation IDs to the ranked semantic matches."""
+        request = RetrievalRequest(query=question) if isinstance(question, str) else question
         return [
             RetrievedPassage(
                 score=match.score,
@@ -34,15 +36,16 @@ class Orchestrator:
                     passage_id=f"P{match.rank}",
                 ),
             )
-            for match in self.retriever.retrieve(question)
+            for match in self.retriever.retrieve(request)
         ]
 
-    async def answer(self, question: str) -> AnswerResult:
+    async def answer(self, question: RetrievalRequest | str) -> AnswerResult:
         retrieved_passages = self.retrieve_passages(question)
         if not retrieved_passages:
             return AnswerResult(answer=INSUFFICIENT_EVIDENCE_ANSWER)
 
-        messages = self.prompt_builder.build(question, retrieved_passages)
+        query = question if isinstance(question, str) else question.query
+        messages = self.prompt_builder.build(query, retrieved_passages)
         client = self.llm_client_factory()
         chunks = [chunk async for chunk in client.stream(messages)]
         answer = "".join(chunks).strip()
