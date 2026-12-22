@@ -24,10 +24,7 @@ class BaseVectorStore(ABC):
             chunks: list[Chunk],
             embeddings: np.ndarray,
             *,
-            top_k: int,
             embedding_metadata: EmbeddingMetadata,
-            score_threshold: float | None = None,
-            filters: RetrievalFilter | None = None
     ) -> None:
         ...
 
@@ -38,6 +35,8 @@ class BaseVectorStore(ABC):
         *,
         top_k: int,
         embedding_metadata: EmbeddingMetadata,
+        score_threshold: float | None = None,
+        filters: RetrievalFilter | None = None
     ) -> list[RetrievedChunk]:
         ...
 
